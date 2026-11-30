@@ -19,7 +19,9 @@
 #include <nccl.h>
 #include <nccl_device.h>
 
+#include <chrono>
 #include <cstring>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <unordered_map>
@@ -39,6 +41,18 @@ int reportNcclError(ncclResult_t result, const char* operation) {
     LOG(ERROR) << "[Device NCCL] " << operation
                << " failed: " << ncclGetErrorString(result);
     return -1;
+}
+
+using SteadyClock = std::chrono::steady_clock;
+
+void printNcclTiming(const char* operation, int rank, int world_size,
+                     SteadyClock::time_point start) {
+    const auto elapsed = SteadyClock::now() - start;
+    const auto elapsed_ms =
+        std::chrono::duration<double, std::milli>(elapsed).count();
+    std::cout << "NCCL_TIMING rank=" << rank << " world_size=" << world_size
+              << " operation=" << operation << " elapsed_ms=" << elapsed_ms
+              << std::endl;
 }
 
 int reportCudaError(cudaError_t result, const char* operation) {
@@ -196,9 +210,16 @@ class NcclDeviceTransportImpl final : public NcclTransport {
             return -1;
         }
 
+        const auto comm_start = SteadyClock::now();
         if (initializeHostComm(config, id) != 0) {
             comm_ = nullptr;
             return -1;
+        }
+
+        if (config.rank == 0 || config.rank == 4) {
+            printNcclTiming(config.inplace ? "ncclCommInitRankConfig"
+                                           : "ncclCommInitRank",
+                            config.rank, config.num_ranks, comm_start);
         }
 
         // Establish the smallest possible rank-wide status path immediately
@@ -275,9 +296,15 @@ class NcclDeviceTransportImpl final : public NcclTransport {
             requirements.ginTrafficClass = config.gin_traffic_class;
         }
 
+        const auto dev_comm_start = SteadyClock::now();
         const bool local_dev_comm_valid =
             reportNcclError(ncclDevCommCreate(comm_, &requirements, &dev_comm_),
                             "ncclDevCommCreate") == 0;
+
+        if (local_dev_comm_valid && (config.rank == 0 || config.rank == 4)) {
+            printNcclTiming("ncclDevCommCreate", config.rank, config.num_ranks,
+                            dev_comm_start);
+        }
 
         // Record rank-local ownership before group agreement so the abort path
         // destroys a successful local create even if another rank failed.
@@ -432,8 +459,14 @@ class NcclDeviceTransportImpl final : public NcclTransport {
         }
 
         void* ptr = nullptr;
+        const auto start = SteadyClock::now();
         if (reportNcclError(ncclMemAlloc(&ptr, bytes), "ncclMemAlloc") != 0) {
             return nullptr;
+        }
+
+        if (properties_.rank == 0 || properties_.rank == 4) {
+            printNcclTiming("ncclMemAlloc", properties_.rank,
+                            properties_.num_ranks, start);
         }
 
         allocations_.insert(ptr);
@@ -477,12 +510,20 @@ class NcclDeviceTransportImpl final : public NcclTransport {
         }
 
         ncclWindow_t window = nullptr;
+        const auto start = SteadyClock::now();
         if (reportNcclError(
                 ncclCommWindowRegister(
                     comm_, ptr, bytes, &window,
                     NCCL_WIN_COLL_SYMMETRIC | NCCL_WIN_STRICT_ORDERING),
                 "ncclCommWindowRegister") != 0) {
             return -1;
+        }
+
+        if (properties_.rank == 0 || properties_.rank == 4) {
+            printNcclTiming("ncclCommWindowRegister", properties_.rank,
+                            properties_.num_ranks, start);
+            LOG(WARNING) << "[Device NCCL] registered buffer " << ptr
+                         << " of size " << bytes << " with window " << window;
         }
 
         if (next_registration_id_ == 0) {
