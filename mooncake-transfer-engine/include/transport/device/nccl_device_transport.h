@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -43,6 +44,11 @@ enum class NcclGinConnectionType : uint8_t {
     kNone = 0,
     kFull,
     kRail,
+};
+
+struct NcclInplaceConfig {
+    int lsa_size;
+    bool is_nccl_inplace_joiner = false;
 };
 
 struct NcclTransportConfig {
@@ -70,6 +76,7 @@ struct NcclTransportConfig {
     bool nonblocking_init = false;
     int init_deadline_ms = 0;
     std::shared_ptr<std::atomic<bool>> init_cancel_flag;
+    std::optional<NcclInplaceConfig> inplace;
 };
 
 struct NcclTransportProperties {
@@ -221,6 +228,15 @@ class NcclTransport {
     // participation. The default preserves source compatibility for external
     // transports that do not need a distinct local-abort path.
     virtual int abort() { return shutdown(); }
+
+    virtual std::vector<int32_t> createAdmissionId() { return {}; }
+    virtual int shrinkInplace(std::vector<int>) { return -1; }
+    virtual int growInplace(const std::vector<int32_t>&,
+                            const std::vector<int>&) {
+        return -1;
+    }
+    virtual int joinerReady() { return -1; }
+    virtual int activeRankCount() { return -1; }
 };
 
 // Create the CUDA-only NCCL LSA/GIN device transport.

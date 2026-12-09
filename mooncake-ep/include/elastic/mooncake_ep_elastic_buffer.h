@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <mooncake_ep_buffer.h>
+#include <transport/device/nccl_device_transport.h>
 
 namespace mooncake {
 
@@ -98,7 +99,8 @@ class MooncakeElasticBuffer {
         const std::vector<int32_t>& logical_to_transport_slots,
         std::function<bool(bool)> init_status_callback = {},
         int init_deadline_ms = 0,
-        std::shared_ptr<NcclInitCancelToken> init_cancel_token = {});
+        std::shared_ptr<NcclInitCancelToken> init_cancel_token = {},
+        std::optional<device::NcclInplaceConfig> inplace_config = std::nullopt);
 
     ~MooncakeElasticBuffer();
 
@@ -126,6 +128,11 @@ class MooncakeElasticBuffer {
         const std::vector<int32_t>& nccl_unique_id, int logical_rank,
         int logical_num_ranks,
         const std::vector<int32_t>& logical_to_transport_slots);
+    std::vector<int32_t> create_nccl_admission_id();
+    void shrink_nccl_inplace(const std::vector<int>& ranks);
+    void grow_nccl_inplace(const std::vector<int32_t>& admission_id,
+                           const std::vector<int>& joining_ranks);
+    void nccl_joiner_ready();
     void set_ibgda_membership(
         int logical_rank, int logical_num_ranks,
         const std::vector<int32_t>& logical_to_transport_slots);
@@ -237,6 +244,7 @@ class MooncakeElasticBuffer {
     static ElasticTopology discover_topology(int rank, int num_ranks,
                                              bool allow_hybrid_mode);
     std::shared_ptr<void> ensure_deterministic_rank_count_buffer(int num_sms);
+    void require_inplace_nccl_state() const;
 };
 
 }  // namespace mooncake
