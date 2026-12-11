@@ -964,6 +964,20 @@ void MooncakeElasticBuffer::grow_nccl_inplace(
                    elastic::layout::WorkspaceLayout::kNumBarrierSignalBytes));
     CUDA_CHECK(cudaDeviceSynchronize());
     std::memset(host_workspace_, 0, host_workspace_bytes_);
+    // After an in-place recovery the kernels retain reduced device masks.
+    // Admission is complete, so clear old communication scratch and restore
+    // the original fixed-capacity masks before publishing the new membership.
+    const auto full_so = full_rank_mask(topology_.num_scaleout_ranks);
+    const auto full_su = full_rank_mask(topology_.num_scaleup_ranks);
+    if (active_so_mask_ != full_so || active_su_mask_ != full_su) {
+        auto stream = communication_stream();
+        auto ctx = make_launch_context(-1);
+        launch_nccl_elastic_recovery_cleanup(ctx, active_so_mask_, full_so,
+                                            full_su, max_channels_used_, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        active_so_mask_ = full_so;
+        active_su_mask_ = full_su;
+    }
     state.confirm_inplace_membership();
 #else
     (void)admission_id;

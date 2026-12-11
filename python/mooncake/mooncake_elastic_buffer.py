@@ -995,6 +995,7 @@ class ElasticBuffer:
         self._launch_waiters = 0
         self._ft_state = "ACTIVE"
         self._recovery_epoch = 0
+        self._inplace_recovered_then_grown = False
         self._reset_fault_masks()
 
     def _reset_fault_masks(self) -> None:
@@ -1204,6 +1205,12 @@ class ElasticBuffer:
     ) -> str:
         alive = sorted(int(rank) for rank in alive_old_members)
         with self._transition_lock:
+            if self._nccl_inplace_membership and (
+                self._recovery_epoch or self._inplace_recovered_then_grown
+            ):
+                raise RuntimeError(
+                    "repeated NCCL in-place recovery is not supported by this POC"
+                )
             if (
                 not alive
                 or len(set(alive)) != len(alive)
@@ -1230,6 +1237,10 @@ class ElasticBuffer:
             }
             if not active or not active.issubset(alive):
                 raise ValueError("recovery masks must select only alive old members")
+            if self._nccl_inplace_membership and active != set(alive):
+                raise ValueError(
+                    "this POC requires all NCCL survivors to be active in the masks"
+                )
             if (
                 self.runtime is None
                 or self._pending_membership is not None
@@ -1265,6 +1276,15 @@ class ElasticBuffer:
             if not runtime.run_recovery_fence(alive_so_mask):
                 raise RuntimeError("ElasticBuffer recovery fence failed")
             collectives.barrier("recover-quiesced")
+            if self._nccl_inplace_membership:
+                leaving = sorted(set(self._members) - set(alive))
+                error = None
+                try:
+                    if leaving:
+                        runtime.shrink_nccl_inplace(leaving)
+                except Exception as exc:
+                    error = str(exc)
+                self._check_inplace_status(collectives, "recover-nccl-shrink", error)
             with self._transition_lock:
                 if self.runtime is not runtime or self._ft_state != "RECOVERING":
                     raise RuntimeError("ElasticBuffer recovery was interrupted")
@@ -1278,6 +1298,10 @@ class ElasticBuffer:
                     raise RuntimeError("ElasticBuffer recovery was interrupted")
                 self._recovery_epoch = int(epoch)
             collectives.barrier("recover-ready")
+            if self._nccl_inplace_membership:
+                self._publish_inplace_membership(
+                    alive, collectives, (*self._generation, -1)
+                )
             with self._transition_lock:
                 if self.runtime is not runtime or self._ft_state != "RECOVERING":
                     raise RuntimeError("ElasticBuffer recovery was interrupted")
@@ -2161,6 +2185,12 @@ class ElasticBuffer:
                 error = str(exc)
             self._check_inplace_status(collectives, "inplace-nccl-grow", error)
             self._refresh_topology_from_runtime()
+            recovered_epochs = collectives.all_gather(
+                "inplace-prior-recovery-epoch", self._recovery_epoch
+            )
+            self._inplace_recovered_then_grown = any(recovered_epochs)
+            self._reset_fault_masks()
+            self._ft_state = "ACTIVE"
             self._publish_inplace_membership(target, collectives, generation)
 
     def set_membership(
